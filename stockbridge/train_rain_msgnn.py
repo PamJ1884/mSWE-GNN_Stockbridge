@@ -67,6 +67,16 @@ What changes, and why
   with the most total rain (manifest.csv rainfall_raw_sum) of each phase
   present in valid, so every seed maps the same events.
 * The test split is never read (only its event IDs, to reject test events).
+* --rain-scale-mm (default 10, the patch 3 value): the rain features are
+  mm / rain_scale_mm. Recorded in config_used.json with the largest rain
+  feature the model sees per phase (rain_features_max_by_phase), computed
+  with rain_msgnn.rain_features on every training transition of the run's
+  train and valid events. Phase 3 rain reaches ~30 mm per 5 min, so with 10
+  its features go up to ~3; with 30 they stay <= ~1.
+* --max-epochs is an alias of --epochs (the length of the 'rest' stage).
+* Every epoch logs its time, the GPU peak (torch max_memory_allocated since
+  the start of the epoch) and the host peak RSS of the process (ru_maxrss,
+  since the process started: the kernel does not reset it per epoch).
 
 Phases: phase 2 = R001-R100, phase 3 = R101-R300
 (pt/stockbridge_phase2plus3_300_v01 manifest).
@@ -92,6 +102,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -104,7 +115,8 @@ import yaml  # noqa: E402
 from stockbridge import dataset as sbd  # noqa: E402
 from stockbridge.m17k_metrics import (  # noqa: E402
     ROLLOUT_FIELDNAMES, Persistence, RainBucket, evaluate_rollout, swegnn_rmse_loss, where_water)
-from stockbridge.rain_msgnn import RAIN_FORCINGS, RAIN_INJECTIONS, RainMSGNN, module_groups  # noqa: E402
+from stockbridge.rain_msgnn import (  # noqa: E402
+    RAIN_FORCINGS, RAIN_INJECTIONS, RainMSGNN, module_groups, rain_features)
 from stockbridge.rollout import rollout  # noqa: E402
 
 M17K_REFERENCE = {
@@ -145,6 +157,16 @@ def parse_split_counts(text: str) -> dict[str, int]:
         if counts[split] < 1:
             raise argparse.ArgumentTypeError(f"split count must be >= 1: {item!r}")
     return counts
+
+
+def positive_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"must be a positive number: {text!r}")
+    return value
 
 
 def event_phase(event_id: str) -> str:
@@ -196,12 +218,14 @@ def parse_args(argv=None):
     p.add_argument("--rain-forcing", choices=RAIN_FORCINGS, default="multiplicative")
     p.add_argument("--rain-residual", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--dynamic-encoder-bias", action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument("--rain-scale-mm", type=float, default=10.0)
+    p.add_argument("--rain-scale-mm", type=positive_float, default=10.0,
+                   help="rain features = mm / rain_scale_mm (default 10, the patch 3 value)")
     # loss and curriculum
     p.add_argument("--loss-q-weight", type=float, default=3.0)
     p.add_argument("--rollout-schedule", default="1:5,2:5,4:10,6:rest",
                    help="'steps:epochs,...'; the last item may be 'steps:rest' (until --epochs)")
-    p.add_argument("--epochs", type=int, default=100)
+    p.add_argument("--epochs", "--max-epochs", dest="epochs", type=int, default=100,
+                   help="maximum number of epochs (the 'rest' stage fills up to it)")
     p.add_argument("--max-starts-per-event", type=int, default=4, help="0 = all starts")
     p.add_argument("--start-time-index", type=int, default=0)
     p.add_argument("--end-time-index", type=int, default=23)
@@ -308,6 +332,16 @@ def peak_mem_mb(device):
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
 
 
+def host_peak_rss_mb():
+    """Peak resident set size of this process since it started (MB)."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+
+
+def gpu_peak_mb(device):
+    """torch max_memory_allocated since the last reset_peak (MB); None on the CPU."""
+    return torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else None
+
+
 def reset_peak(device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -412,6 +446,31 @@ def load_data(args, events=None):
             ev = sbd.load_event(root, split, eid)
             out["rain_total"][eid] = float(ev["rainfall_global"].sum())
             out[split].append(builder.event_to_nodes(ev))
+    return out
+
+
+def rain_feature_max(node_event, alignment, rain_scale_mm, time_indices):
+    """Largest rain feature of the event over the transitions, as the model computes it.
+
+    Same rain_a / rain_b / rain_interval_m as StockbridgeMultiscale.build_sample,
+    passed through rain_msgnn.rain_features (no graph is built).
+    """
+    pairs = [sbd.interval_rainfall_tensors(node_event, t, alignment) for t in time_indices]
+    a = torch.cat([p[0] for p in pairs])
+    b = torch.cat([p[1] for p in pairs])
+    g = SimpleNamespace(rain_a=a.to(torch.float32), rain_b=b.to(torch.float32),
+                        rain_interval_m=(0.5 * (a + b) * sbd.DT_SECONDS).to(torch.float32))
+    return float(rain_features(g, rain_scale_mm, sbd.DT_SECONDS).max())
+
+
+def rain_features_by_phase(data, builder, rain_scale_mm, time_indices):
+    out = {}
+    for ne in data["train"] + data["valid"]:
+        eid = ne["event_id"]
+        v = rain_feature_max(ne, builder.rainfall_alignment, rain_scale_mm, time_indices)
+        ph = event_phase(eid)
+        if ph not in out or v > out[ph]["max"]:
+            out[ph] = {"max": v, "event_id": eid}
     return out
 
 
@@ -718,12 +777,18 @@ def main(argv=None, data=None):
                  if args.lr_step_size else None)
     n_params = sum(p.numel() for p in model.parameters())
     groups = list(module_groups(model))
+    rain_max = rain_features_by_phase(data, builder_cpu, args.rain_scale_mm, time_indices)
+    print(f"Rain scale {args.rain_scale_mm} mm | max rain feature per phase: "
+          + ", ".join(f"{ph} {v['max']:.4f} ({v['event_id']})" for ph, v in sorted(rain_max.items())), flush=True)
     print(f"RainMSGNN {args.rain_injection}/{args.rain_forcing} residual {args.rain_residual} | "
           f"{n_params} parameters | schedule {schedule}", flush=True)
 
     config = {
         "args": {k: json_safe(v) for k, v in vars(args).items()},
         "model_kwargs": kw, **sizes, "num_parameters": n_params, "schedule_per_epoch": schedule,
+        "rain_scale_mm": args.rain_scale_mm, "rain_features_max_by_phase": rain_max,
+        "rain_features_max_note": "max of rain_msgnn.rain_features (interval mm, start and end mm per 5 min, "
+                                  "/ rain_scale_mm) over the training transitions of this run's train+valid events",
         "git_commit": git_commit(), "m17k_reference": M17K_REFERENCE,
         "stage1_valid_reference": stage1_reference, "stage1_valid_reference_note": stage1_note,
         "device": str(device), "host": platform.node(),
@@ -782,7 +847,8 @@ def main(argv=None, data=None):
     # training
     fieldnames = (["epoch", "rollout_steps", "train_starts", "optimizer_steps", "lr", "train_loss_mean",
                    "train_loss_min", "train_loss_max", "mean_grad_norm", "train_seconds", "valid_seconds",
-                   "epoch_seconds", "peak_mem_mb", "grad_checkpoint", "validated", "is_best", "best_epoch"]
+                   "epoch_seconds", "peak_mem_mb", "gpu_peak_mem_mb", "host_peak_rss_mb",
+                   "grad_checkpoint", "validated", "is_best", "best_epoch"]
                   + [f"grad_{g}" for g in groups] + [f"valid_{k}" for k in VALID_KEYS]
                   + [f"dry_{k}" for k in DRY_KEYS] + ["valid_H_RMSE_skill_vs_dry"])
     best_key, best_epoch, best_summary = (-math.inf, math.inf), 0, None
@@ -821,6 +887,7 @@ def main(argv=None, data=None):
                 else:
                     since_improvement += 1 if args.valid_every == 1 else args.valid_every
             peak = peak_mem_mb(device)
+            gpu_peak, host_peak = gpu_peak_mb(device), host_peak_rss_mb()
             save_checkpoint(out_dir / "last.pt", model, optimizer, scheduler, epoch, args,
                             {**info, "valid_summary": summary, "best_epoch": best_epoch})
             epochs_completed = epoch
@@ -830,6 +897,7 @@ def main(argv=None, data=None):
                                                    "mean_grad_norm")},
                    "train_seconds": train_seconds, "valid_seconds": valid_seconds,
                    "epoch_seconds": time.perf_counter() - t_epoch, "peak_mem_mb": peak,
+                   "gpu_peak_mem_mb": gpu_peak, "host_peak_rss_mb": host_peak,
                    "grad_checkpoint": use_ckpt, "validated": validated, "is_best": is_best,
                    "best_epoch": best_epoch,
                    **{f"grad_{g}": v for g, v in tr["grad_norm_by_module"].items()},
@@ -842,7 +910,9 @@ def main(argv=None, data=None):
             vtxt = (f" | valid CSI0.05 {summary['CSI_0p05_mean']} H_RMSE {summary['H_RMSE_active_mean']:.5f} "
                     f"Qpeak {summary['Qmag_peak_ratio_mean']}" if summary else "")
             print(f"Epoch {epoch}/{len(schedule)} k={k} | train {tr['train_loss_mean']:.5g} | "
-                  f"{row['epoch_seconds']:.1f} s | peak {peak:.0f} MB{vtxt} | best {best_epoch}", flush=True)
+                  f"{row['epoch_seconds']:.1f} s (train {train_seconds:.1f} s, valid {valid_seconds:.1f} s) | "
+                  f"GPU peak {'-' if gpu_peak is None else f'{gpu_peak:.0f} MB'} | host peak {host_peak:.0f} MB"
+                  f"{vtxt} | best {best_epoch}", flush=True)
             if final_stage and since_improvement >= args.patience:
                 early_stopped = True
                 print(f"Early stopping at epoch {epoch}", flush=True)
