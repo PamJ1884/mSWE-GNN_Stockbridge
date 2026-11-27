@@ -29,7 +29,8 @@ Checks (written to export_report.json; the script exits 1 if one fails)
     evaluate_rollout), reproduce the H metrics of best_metrics.json:
     H_RMSE_active_mean, CSI_0p01/0p05/0p10_mean,
     final_step_pred_over_true_volume_mean, H_peak_ratio_mean,
-    steps_with_all_dry_prediction (relative tolerance --rtol, 1e-5). Q is
+    steps_with_all_dry_prediction (relative tolerance --tolerance, default
+    1e-5; the maximum relative difference found is reported). Q is
     not exported, so the Q metrics are compared through a full
     evaluate_rollout of the model (also reported). Only when the exported
     events are the run's valid events.
@@ -90,7 +91,8 @@ def parse_args(argv=None):
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--run-name", default=None, help="default: <run folder parent>_<run folder>")
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    p.add_argument("--rtol", type=float, default=1e-5)
+    p.add_argument("--tolerance", "--rtol", dest="tolerance", type=float, default=1e-5,
+                   help="relative tolerance of check (a) (default 1e-5, as on the GPU; e.g. 1e-4 on the CPU)")
     p.add_argument("--overwrite", action="store_true")
     args = p.parse_args(argv)
     if args.events and args.split:
@@ -145,10 +147,11 @@ def rel_diff(a, b):
     return abs(a - b) / max(abs(b), 1e-12)
 
 
-def compare(got: dict, ref: dict, keys, rtol):
+def compare(got: dict, ref: dict, keys, tolerance):
     diffs = {k: rel_diff(got.get(k), ref.get(k)) for k in keys if k in ref}
-    return {"max_relative_diff": max(diffs.values()) if diffs else None,
-            "ok": all(d <= rtol for d in diffs.values()), "relative_diff": diffs,
+    worst = max(diffs, key=diffs.get) if diffs else None
+    return {"max_relative_diff": diffs[worst] if diffs else None, "max_relative_diff_key": worst,
+            "tolerance": tolerance, "ok": all(d <= tolerance for d in diffs.values()), "relative_diff": diffs,
             "got": {k: got.get(k) for k in diffs}, "reference": {k: ref.get(k) for k in diffs}}
 
 
@@ -295,12 +298,12 @@ def main(argv=None):
     if is_run_valid and best_path.is_file():
         best = json.loads(best_path.read_text())["summary"]
         h = m17k_h_summary(back, node_events, flat0, n0, cell_area)
-        report["checks"]["a_export_vs_best_metrics"] = compare(h, best, H_KEYS, args.rtol)
+        report["checks"]["a_export_vs_best_metrics"] = compare(h, best, H_KEYS, args.tolerance)
         time_indices = list(range(int(cargs.get("start_time_index", 0)), int(cargs.get("end_time_index", 23)) + 1))
         full, _, _ = evaluate_rollout(model, builder, [sbd.node_event_to(ne, device) for ne in node_events],
                                       time_indices, cell_area)
-        report["checks"]["a_model_vs_best_metrics_all_keys"] = compare(full, best, MODEL_KEYS, args.rtol)
-        report["checks"]["a_export_vs_model_same_code_path"] = compare(h, full, H_KEYS, args.rtol)
+        report["checks"]["a_model_vs_best_metrics_all_keys"] = compare(full, best, MODEL_KEYS, args.tolerance)
+        report["checks"]["a_export_vs_model_same_code_path"] = compare(h, full, H_KEYS, args.tolerance)
     else:
         report["checks"]["a_export_vs_best_metrics"] = {
             "ok": None, "skipped": "events are not the run's valid events" if not is_run_valid
@@ -319,13 +322,14 @@ def main(argv=None):
         "dataset_root": str(root), "pt_manifest": str(args.pt_manifest),
         "events": {eid: manifest[eid]["event_id"] for eid in ids},
         "export_git_commit": git_commit(), "device": str(device), "torch": torch.__version__,
-        "host": platform.node(), "checks_ok": ok,
+        "host": platform.node(), "checks_ok": ok, "tolerance_check_a": args.tolerance,
         "seconds": time.perf_counter() - t_start,
     }
     (pred_dir / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
     (pred_dir / "export_report.json").write_text(json.dumps(report, indent=2, default=str))
     for name, c in report["checks"].items():
-        extra = f" (max rel diff {c['max_relative_diff']:.2e})" if c.get("max_relative_diff") is not None else ""
+        extra = (f" (max rel diff {c['max_relative_diff']:.2e} in {c['max_relative_diff_key']}, "
+                 f"tolerance {c['tolerance']:.0e})" if c.get("max_relative_diff") is not None else "")
         print(f"Check {name}: {c.get('ok')}{extra}", flush=True)
     print(f"{'OK' if ok else 'FAILED'}: {len(ids)} events -> {pred_dir} ({meta['seconds']:.0f} s)", flush=True)
     return 0 if ok else 1
