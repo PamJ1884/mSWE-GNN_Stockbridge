@@ -1,10 +1,11 @@
 """Export RainMSGNN rollout predictions to the common evaluation format.
 
 Run from anywhere:
-    python stockbridge/export_predictions.py --checkpoint .../best.pt --out ... \
+    python stockbridge/export_predictions.py --checkpoint .../best.pt \
+        --predictions-root ~/flood/03_outputs/comparisons/eval_protocol/predictions \
         --pt-manifest .../stockbridge_phase2plus3_300_manifest.csv \
-        [--config .../config_used.json] [--dataset-root ...] [--events R002,R006 | --split valid] \
-        [--run-name NAME] [--device auto|cpu|cuda]
+        [--config .../config_used.json] [--dataset-root ...] [--split valid] [--events R002,R006] \
+        [--model-name RainMSGNN] [--run-id seed1884_rain10] [--device auto|cpu|cuda] [--tolerance 1e-5]
 
 What it does
 ------------
@@ -16,7 +17,9 @@ What it does
   train_rain_msgnn.py (m17k_metrics.evaluate_rollout): 24 steps from the
   dry CityCAT state at T0, constrained state fed back. Step k = 0..23
   predicts T(k+1).
-* Writes <out>/predictions/RainMSGNN_<run>/<event_id>.npy: float32
+* Events: the --split events of the PT manifest (default valid); test
+  events are never loaded (asserted). Writes
+  <predictions-root>/<model>/<run-id>/<split>/<event_id>.npy: float32
   (24, 305, 326) = (T1..T24, y, x), constrained H in metres, inactive cells
   0; event_id as in the PT manifest (e.g. R002_stockbridge_T000_T024). Plus
   meta.json (checkpoint path and sha256, config, git commit, events, checks)
@@ -85,19 +88,19 @@ def parse_args(argv=None):
     p.add_argument("--dataset-root", type=Path, default=None, help="default: args.dataset_root of the config")
     p.add_argument("--pt-manifest", type=Path, required=True,
                    help="PT manifest (event_id, split, view_path/source_path): file names and check (c)")
-    p.add_argument("--events", default=None, help="comma list of short IDs (R002,...); default: the run's valid events")
-    p.add_argument("--split", choices=("train", "valid", "test"), default=None,
-                   help="all events of this dataset split instead of --events")
-    p.add_argument("--out", type=Path, required=True)
-    p.add_argument("--run-name", default=None, help="default: <run folder parent>_<run folder>")
+    p.add_argument("--split", choices=("valid", "train"), default="valid",
+                   help="manifest split exported (default valid); test is never read")
+    p.add_argument("--events", default=None,
+                   help="comma list of short IDs (R002,...), a subset of --split (default: every event of the split)")
+    p.add_argument("--predictions-root", type=Path, required=True,
+                   help="writes <root>/<model>/<run-id>/<split>/<event_id>.npy + meta.json")
+    p.add_argument("--model-name", default="RainMSGNN")
+    p.add_argument("--run-id", default=None, help="default: the name of the checkpoint's folder (e.g. seed1884_rain10)")
     p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p.add_argument("--tolerance", "--rtol", dest="tolerance", type=float, default=1e-5,
                    help="relative tolerance of check (a) (default 1e-5, as on the GPU; e.g. 1e-4 on the CPU)")
     p.add_argument("--overwrite", action="store_true")
-    args = p.parse_args(argv)
-    if args.events and args.split:
-        p.error("use --events or --split, not both")
-    return args
+    return p.parse_args(argv)
 
 
 def sha256_file(path: Path) -> str:
@@ -199,29 +202,33 @@ def main(argv=None):
     config = json.loads(config_path.read_text())
     cargs = config["args"]
     root = (args.dataset_root or Path(cargs["dataset_root"])).expanduser()
-    run_name = args.run_name or f"{run_dir.parent.name}_{run_dir.name}"
-    pred_dir = args.out.expanduser() / "predictions" / f"RainMSGNN_{run_name}"
+    run_name = args.run_id or run_dir.name
+    pred_dir = args.predictions_root.expanduser() / args.model_name / run_name / args.split
     if pred_dir.exists() and any(pred_dir.iterdir()) and not args.overwrite:
         sys.exit(f"{pred_dir} is not empty; use --overwrite")
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available())
                           or args.device == "cuda" else "cpu")
 
     # events: short IDs -> dataset split
-    split_of = {e: s for s in sbd.SPLITS for e in sbd.split_event_ids(root, s)}
-    if args.split:
-        ids = [e for e, s in split_of.items() if s == args.split]
-    elif args.events:
+    # events: the --split events of the PT manifest (IDs only are read for the other splits)
+    manifest = read_pt_manifest(args.pt_manifest.expanduser())
+    split_ids = [e for e, m in manifest.items() if m["split"] == args.split]
+    if args.events:
         ids = [e.strip() for e in args.events.split(",") if e.strip()]
+        outside = [e for e in ids if e not in split_ids]
+        if outside:
+            sys.exit(f"--events not in the {args.split} split of the manifest: {outside}")
     else:
-        ids = list(config["valid_event_ids"])
+        ids = split_ids
     ids = sorted(ids, key=sbd._natural_event_key)
+    split_of = {e: s for s in sbd.SPLITS for e in sbd.split_event_ids(root, s)}  # dataset split of each ID
     missing = [e for e in ids if e not in split_of]
     if missing:
         sys.exit(f"events not in {root}: {missing}")
-    manifest = read_pt_manifest(args.pt_manifest.expanduser())
-    missing = [e for e in ids if e not in manifest]
-    if missing:
-        sys.exit(f"events not in {args.pt_manifest}: {missing}")
+    wrong = {e: split_of[e] for e in ids if split_of[e] != args.split}
+    if wrong:
+        sys.exit(f"dataset split differs from the manifest split {args.split}: {wrong}")
+    assert not [e for e in ids if manifest[e]["split"] == "test" or split_of[e] == "test"], "test event selected"
     is_run_valid = sorted(ids, key=sbd._natural_event_key) == sorted(config["valid_event_ids"], key=sbd._natural_event_key)
 
     # model and builder
@@ -245,8 +252,11 @@ def main(argv=None):
     report = {"checks": {}, "events": {}}
     node_events, rasters, align = [], {}, {}
     cell_area = float(cargs.get("cell_area", 25.0))
+    loaded = []
     for eid in ids:
+        assert manifest[eid]["split"] != "test" and split_of[eid] != "test", f"refusing to load test event {eid}"
         ev = sbd.load_event(root, split_of[eid], eid)
+        loaded.append(eid)
         ne_cpu = builder_cpu.event_to_nodes(ev)
         ne = sbd.node_event_to(ne_cpu, device)
         with torch.inference_mode():
@@ -291,6 +301,9 @@ def main(argv=None):
         if not np.isfinite(a).all() or (a < 0).any():
             b_bad[eid] = "non-finite or negative values"
         back[eid] = a
+    test_ids = {e for e, m in manifest.items() if m["split"] == "test"}
+    assert not test_ids & set(loaded), f"test events were loaded: {sorted(test_ids & set(loaded))}"
+    report["loaded_events"] = loaded
     report["checks"]["b_inactive_zero"] = {"ok": not b_bad, "problems": b_bad}
     report["checks"]["c_alignment"] = {"ok": all(v["ok"] for v in align.values()), "per_event": align}
 
@@ -311,7 +324,12 @@ def main(argv=None):
 
     ok = all(v.get("ok") in (True, None) for v in report["checks"].values())
     meta = {
-        "model": "RainMSGNN", "run_name": run_name,
+        "model": args.model_name, "run_id": run_name, "split": args.split,
+        "event_ids": [manifest[eid]["event_id"] for eid in ids],
+        "test_events_loaded": 0,
+        "preprocessing": "SWE-GNN multiscale dataset (dataset_root); rain features mm / rain_scale_mm "
+                         "(model_kwargs); rollout of 24 steps from the dry CityCAT T0, constrained state "
+                         "(H >= 0) fed back; scale-0 H painted on the raster with flat_index0",
         "format": "float32 .npy, (24, 305, 326) = (T1..T24, y, x), constrained H (m), inactive cells 0; "
                   "step k predicts T(k+1) from a rollout started at the dry CityCAT T0",
         "checkpoint": str(ckpt_path), "checkpoint_sha256": sha256_file(ckpt_path),
